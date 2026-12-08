@@ -1,0 +1,243 @@
+-- Test BM25 index behavior with table inheritance
+
+-- Load pg_textsearch extension
+CREATE EXTENSION IF NOT EXISTS pg_textsearch;
+
+-- =============================================================================
+-- Test 1: PostgreSQL native table inheritance
+-- BM25 indexes on parent tables only index direct rows (ONLY semantics),
+-- not inherited rows from child tables
+-- =============================================================================
+CREATE TABLE parent_docs (
+    id SERIAL PRIMARY KEY,
+    content TEXT
+);
+
+CREATE TABLE child_docs1 (
+    category TEXT DEFAULT 'category1'
+) INHERITS (parent_docs);
+
+CREATE TABLE child_docs2 (
+    category TEXT DEFAULT 'category2'
+) INHERITS (parent_docs);
+
+-- Insert data into child tables
+INSERT INTO child_docs1 (content) VALUES
+    ('The quick brown fox jumps over the lazy dog'),
+    ('PostgreSQL inheritance allows tables to share structure');
+
+INSERT INTO child_docs2 (content) VALUES
+    ('Database normalization reduces redundancy'),
+    ('Indexes help improve query performance');
+
+-- Verify parent sees inherited data
+SELECT COUNT(*) as parent_count FROM parent_docs;
+SELECT COUNT(*) as parent_only_count FROM ONLY parent_docs;
+
+-- BM25 index on parent only indexes direct rows (0 documents)
+CREATE INDEX parent_bm25_idx ON parent_docs USING bm25(content)
+    WITH (text_config='english');
+
+-- BM25 index on child table should work
+CREATE INDEX child1_bm25_idx ON child_docs1 USING bm25(content)
+    WITH (text_config='english');
+
+-- Verify child index was created successfully with correct document count
+SELECT bm25_dump_index('child1_bm25_idx')::text ~ 'total_docs: 2' as has_two_docs;
+
+-- BM25 search on the child table returns its top hit.
+SELECT content
+FROM child_docs1
+ORDER BY content <@> to_bm25query('postgresql inheritance', 'child1_bm25_idx')
+LIMIT 1;
+
+-- Cleanup inheritance test
+DROP TABLE child_docs1 CASCADE;
+DROP TABLE child_docs2 CASCADE;
+DROP TABLE parent_docs CASCADE;
+
+-- =============================================================================
+-- Test 2: Regular tables (should work normally)
+-- =============================================================================
+CREATE TABLE regular_docs (
+    id SERIAL PRIMARY KEY,
+    content TEXT
+);
+
+INSERT INTO regular_docs (content) VALUES
+    ('Regular table without inheritance'),
+    ('Should work perfectly with BM25');
+
+-- BM25 index on regular table should work
+CREATE INDEX regular_bm25_idx ON regular_docs USING bm25(content)
+    WITH (text_config='english');
+
+-- Verify regular index works
+SELECT bm25_dump_index('regular_bm25_idx')::text ~ 'total_docs: 2' as has_two_docs;
+
+-- Cleanup
+DROP TABLE regular_docs CASCADE;
+
+-- =============================================================================
+-- Test 3: Inheritance scoring via find_first_child_bm25_index
+-- When querying a parent index that has 0 docs, the scoring code
+-- falls back to the first child's BM25 index for actual scoring.
+-- =============================================================================
+CREATE TABLE inh_parent (
+    id SERIAL PRIMARY KEY,
+    content TEXT
+);
+
+CREATE TABLE inh_child (
+    category TEXT DEFAULT 'cat1'
+) INHERITS (inh_parent);
+
+-- Insert data only into child
+INSERT INTO inh_child (content) VALUES
+    ('the quick brown fox jumps over the lazy dog'),
+    ('postgresql full text search engine'),
+    ('database query optimization techniques'),
+    ('information retrieval and ranking');
+
+-- Create BM25 index on parent (will have 0 docs since data is in child)
+CREATE INDEX inh_parent_bm25 ON inh_parent USING bm25(content)
+    WITH (text_config='english');
+
+-- Create BM25 index on child (will have the actual data)
+CREATE INDEX inh_child_bm25 ON inh_child USING bm25(content)
+    WITH (text_config='english');
+
+-- Query via parent index — should fall back to child index.
+-- ORDER BY makes this an index scan, which resolves the parent in the
+-- planner, so it does not reach find_first_child_bm25_index.
+SELECT content,
+       content <@> to_bm25query('fox', 'inh_parent_bm25') AS score
+FROM inh_parent
+ORDER BY content <@> to_bm25query('fox', 'inh_parent_bm25')
+LIMIT 3;
+
+-- Standalone scoring against the storage-less parent.  Deliberately no
+-- ORDER BY: that is what forces the standalone path (the documented
+-- exception for tests whose target *is* standalone scoring), which is
+-- the only caller of find_first_child_bm25_index.  Scoring every row
+-- exercises the parent -> first-child hop, which swaps the relation,
+-- the index state, the segment snapshot and the memtable source
+-- together; non-matching rows score 0.
+-- The plan assertion guards against this silently becoming an index
+-- scan, which is how the query above stopped covering this path.
+EXPLAIN (COSTS OFF)
+SELECT content, content <@> to_bm25query('fox', 'inh_parent_bm25')
+FROM inh_parent;
+
+SELECT content, round((content <@>
+           to_bm25query('fox', 'inh_parent_bm25'))::numeric, 4) AS score
+FROM inh_parent
+ORDER BY content;
+
+-- Cleanup
+DROP TABLE inh_child CASCADE;
+DROP TABLE inh_parent CASCADE;
+
+-- =============================================================================
+-- Test 4: Inheritance with dropped columns (attnum drift)
+-- When a parent table has dropped columns, child tables created after
+-- the drop get different physical attnum values for the same logical
+-- column. BM25 index matching must handle this by comparing column
+-- names rather than raw attnums. (GitHub issue #288)
+-- =============================================================================
+
+-- 4a: Index scan path (tests indexes_match_by_attribute in scan.c)
+CREATE TABLE drift_parent (
+    id SERIAL PRIMARY KEY,
+    extra_col TEXT,
+    content TEXT
+);
+
+-- Insert data into parent before dropping column
+INSERT INTO drift_parent (extra_col, content) VALUES
+    ('filler', 'the quick brown fox jumps over the lazy dog'),
+    ('filler', 'postgresql full text search engine');
+
+-- Drop a column to create an attnum gap in the parent
+ALTER TABLE drift_parent DROP COLUMN extra_col;
+
+-- Create child AFTER the column drop.  The child will NOT inherit the
+-- dropped-column slot, so "content" gets a different attnum than in
+-- the parent.
+CREATE TABLE drift_child () INHERITS (drift_parent);
+
+INSERT INTO drift_child (content) VALUES
+    ('memory store retrieval and caching layer'),
+    ('database query optimization techniques');
+
+-- Create BM25 indexes on both parent and child
+CREATE INDEX drift_parent_bm25 ON drift_parent USING bm25(content)
+    WITH (text_config='english');
+CREATE INDEX drift_child_bm25 ON drift_child USING bm25(content)
+    WITH (text_config='english');
+
+-- Verify attnum drift exists: parent content attnum != child content attnum
+SELECT
+    (SELECT indkey[0] FROM pg_index
+     WHERE indexrelid = 'drift_parent_bm25'::regclass) AS parent_attnum,
+    (SELECT indkey[0] FROM pg_index
+     WHERE indexrelid = 'drift_child_bm25'::regclass) AS child_attnum,
+    (SELECT indkey[0] FROM pg_index
+     WHERE indexrelid = 'drift_parent_bm25'::regclass) <>
+    (SELECT indkey[0] FROM pg_index
+     WHERE indexrelid = 'drift_child_bm25'::regclass) AS attnums_differ;
+
+-- Index scan through parent should work despite attnum mismatch.
+-- Before the fix, this failed with "tpquery index mismatch".
+SET enable_seqscan = off;
+SELECT id, content <@> 'fox' AS score
+FROM drift_parent
+ORDER BY content <@> 'fox'
+LIMIT 3;
+RESET enable_seqscan;
+
+-- Cleanup
+DROP TABLE drift_child CASCADE;
+DROP TABLE drift_parent CASCADE;
+
+-- 4b: Scoring fallback path (tests find_first_child_bm25_index in
+-- query.c).  Parent index has 0 docs so the scorer falls back to
+-- the first child index.  With attnum drift that lookup used to fail.
+CREATE TABLE drift2_parent (
+    id SERIAL PRIMARY KEY,
+    extra_col TEXT,
+    content TEXT
+);
+
+ALTER TABLE drift2_parent DROP COLUMN extra_col;
+
+CREATE TABLE drift2_child () INHERITS (drift2_parent);
+INSERT INTO drift2_child (content) VALUES
+    ('the quick brown fox jumps over the lazy dog'),
+    ('postgresql full text search engine'),
+    ('database query optimization techniques'),
+    ('information retrieval and ranking');
+
+CREATE INDEX drift2_parent_bm25 ON drift2_parent USING bm25(content)
+    WITH (text_config='english');
+CREATE INDEX drift2_child_bm25 ON drift2_child USING bm25(content)
+    WITH (text_config='english');
+
+-- Verify attnum drift
+SELECT
+    (SELECT indkey[0] FROM pg_index
+     WHERE indexrelid = 'drift2_parent_bm25'::regclass) <>
+    (SELECT indkey[0] FROM pg_index
+     WHERE indexrelid = 'drift2_child_bm25'::regclass) AS attnums_differ;
+
+-- Query via parent index — should fall back to child index for scoring
+SELECT content,
+       content <@> to_bm25query('fox', 'drift2_parent_bm25') AS score
+FROM drift2_parent
+ORDER BY content <@> to_bm25query('fox', 'drift2_parent_bm25')
+LIMIT 3;
+
+-- Cleanup
+DROP TABLE drift2_child CASCADE;
+DROP TABLE drift2_parent CASCADE;
+DROP EXTENSION pg_textsearch CASCADE;

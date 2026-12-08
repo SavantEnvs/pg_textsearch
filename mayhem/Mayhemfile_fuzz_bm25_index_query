@@ -1,0 +1,9 @@
+project: savantenvs/pg_textsearch
+target: fuzz_bm25_index_query
+testsuite:
+  - https://$MAYHEM_DOMAIN/$MAYHEM_PROJECT/$MAYHEM_TARGET/testsuite.tar
+  - file://mayhem/fuzz_bm25_index_query/testsuite
+cmds:
+  - cmd: /mayhem/mayhem/out/pg/bin/fuzz_bm25_index_query
+    libfuzzer: true
+    timeout: 10

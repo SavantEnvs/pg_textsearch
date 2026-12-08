@@ -1,0 +1,10 @@
+project: savantenvs/pg_textsearch
+target: fuzz_sql_session
+testsuite:
+  - https://$MAYHEM_DOMAIN/$MAYHEM_PROJECT/$MAYHEM_TARGET/testsuite.tar
+  - file://mayhem/fuzz_sql_session/testsuite
+cmds:
+  - cmd: /mayhem/mayhem/out/pg/bin/fuzz_sql_session
+    libfuzzer: true
+    timeout: 10
+    dictionary: /mayhem/mayhem/fuzz_sql_session/fuzz_sql_session.dict
